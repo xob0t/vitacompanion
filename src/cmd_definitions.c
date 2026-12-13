@@ -4,6 +4,7 @@
 #include "nosleep.h"
 #include "parser.h"
 #include "perf.h"
+#include "promote.h"
 #include "screenshot.h"
 #include "version.h"
 #include "vpk_install.h"
@@ -23,6 +24,9 @@ static bool validate_release(char **arg_list, size_t arg_count,
     char *res_msg);
 static bool validate_wait(char **arg_list, size_t arg_count,
     char *res_msg);
+static bool append_help_line(char **cursor, size_t *remaining,
+    size_t command_width, const char *command,
+    const char *description);
 
 const cmd_definition cmd_definitions[] = {
     {.name = "help", .description = "Display this help screen", .min_arg_count = 0, .max_arg_count = 0, .validator = NULL, .executor = &cmd_help},
@@ -31,11 +35,13 @@ const cmd_definition cmd_definitions[] = {
     {.name = "nosleep", .description = "Control automatic suspend prevention", .min_arg_count = 1, .max_arg_count = 1, .validator = NULL, .executor = &cmd_nosleep},
     {.name = "perf", .description = "Show clocks, CPU load, FPS, app and battery", .min_arg_count = 0, .max_arg_count = 0, .validator = NULL, .executor = &cmd_perf},
     {.name = "press", .description = "Press or position a synthetic input", .min_arg_count = 1, .max_arg_count = 4, .validator = &validate_press, .executor = &cmd_press},
+    {.name = "promote", .description = "Promote an extracted app directory", .min_arg_count = 1, .max_arg_count = 1, .validator = NULL, .executor = &cmd_promote},
     {.name = "quit", .description = "Quit an app by Title ID, or all apps", .min_arg_count = 1, .max_arg_count = 1, .validator = NULL, .executor = &cmd_quit},
     {.name = "reboot", .description = "Reboot the console", .min_arg_count = 0, .max_arg_count = 0, .validator = NULL, .executor = &cmd_reboot},
     {.name = "release", .description = "Release a synthetic input", .min_arg_count = 1, .max_arg_count = 2, .validator = &validate_release, .executor = &cmd_release},
     {.name = "screen", .description = "Turn the screen on or off", .min_arg_count = 1, .max_arg_count = 1, .validator = NULL, .executor = &cmd_screen},
     {.name = "screenshot", .description = "Save the displayed frame as a BMP", .min_arg_count = 0, .max_arg_count = 1, .validator = NULL, .executor = &cmd_screenshot},
+    {.name = "uninstall", .description = "Uninstall an app by Title ID", .min_arg_count = 1, .max_arg_count = 1, .validator = NULL, .executor = &cmd_uninstall},
     {.name = "version", .description = "Display the Vita Companion version", .min_arg_count = 0, .max_arg_count = 0, .validator = NULL, .executor = &cmd_version},
     {.name = "wait", .description = "Wait for a duration such as 100ms or 3s", .min_arg_count = 1, .max_arg_count = 1, .validator = &validate_wait, .executor = &cmd_wait}
 };
@@ -54,32 +60,59 @@ const cmd_definition *cmd_get_definition(char *cmd_name) {
 }
 
 void cmd_help(char **arg_list, size_t arg_count, char *res_msg) {
-  int longest_cmd = 0;
-  size_t used = 0;
+  char *cursor = res_msg;
+  size_t remaining = CMD_RESPONSE_MAX;
+  size_t longest_cmd = strlen("Command");
+
+  (void)arg_list;
+  (void)arg_count;
+  res_msg[0] = '\0';
 
   for (size_t i = 0; i < COUNT_OF(cmd_definitions); ++i) {
-    int cmd_length = (int)strlen(cmd_definitions[i].name);
+    size_t cmd_length = strlen(cmd_definitions[i].name);
 
     if (cmd_length > longest_cmd) {
       longest_cmd = cmd_length;
     }
   }
 
-  /*
-   * The Vita's snprintf leaves out the padding of "%-*s" but still counts it
-   * in its return value, so measure what was actually written.
-   */
-  snprintf(res_msg, CMD_RESPONSE_MAX, "%-*s\t\t%s\n",
-    longest_cmd, "Command", "Description");
+  if (!append_help_line(&cursor, &remaining, longest_cmd,
+      "Command", "Description"))
+    return;
 
   for (size_t i = 0; i < COUNT_OF(cmd_definitions); ++i) {
-    used = strlen(res_msg);
-    if (used >= CMD_RESPONSE_MAX - 1)
+    if (!append_help_line(&cursor, &remaining, longest_cmd,
+        cmd_definitions[i].name, cmd_definitions[i].description))
       return;
-    snprintf(res_msg + used, CMD_RESPONSE_MAX - used,
-      "%-*s\t\t%s\n", longest_cmd, cmd_definitions[i].name,
-      cmd_definitions[i].description);
   }
+}
+
+static bool append_help_line(char **cursor, size_t *remaining,
+    size_t command_width, const char *command,
+    const char *description)
+{
+  size_t command_length = strlen(command);
+  size_t description_length = strlen(description);
+  size_t padding = command_width > command_length ?
+    command_width - command_length : 0;
+  size_t line_length = command_length + padding + 2 +
+    description_length + 1;
+
+  if (line_length >= *remaining)
+    return false;
+
+  memcpy(*cursor, command, command_length);
+  *cursor += command_length;
+  memset(*cursor, ' ', padding);
+  *cursor += padding;
+  memcpy(*cursor, "\t\t", 2);
+  *cursor += 2;
+  memcpy(*cursor, description, description_length);
+  *cursor += description_length;
+  *(*cursor)++ = '\n';
+  **cursor = '\0';
+  *remaining -= line_length;
+  return true;
 }
 
 
@@ -170,32 +203,6 @@ void cmd_install(char **arg_list, size_t arg_count, char *res_msg) {
     snprintf(res_msg, CMD_RESPONSE_MAX, "Installed %s.\n", title_id);
 }
 
-/*
- * sceAppMgrLaunchAppByUri succeeds for any title ID, and SceShell then shows
- * a full-screen error when the app cannot be started. Ask the package
- * promoter first so that a wrong title ID is reported to the client instead.
- */
-static bool app_is_installed(const char *title_id) {
-  bool loaded = sceSysmoduleIsLoadedInternal(
-    SCE_SYSMODULE_INTERNAL_PROMOTER_UTIL) == SCE_SYSMODULE_LOADED;
-  bool installed = true;
-  int unused;
-
-  /* If the promoter is unavailable, let the launch go ahead. */
-  if (!loaded &&
-      sceSysmoduleLoadModuleInternal(SCE_SYSMODULE_INTERNAL_PROMOTER_UTIL) < 0)
-    return true;
-
-  if (scePromoterUtilityInit() >= 0) {
-    installed = scePromoterUtilityCheckExist(title_id, &unused) >= 0;
-    scePromoterUtilityExit();
-  }
-
-  if (!loaded)
-    sceSysmoduleUnloadModuleInternal(SCE_SYSMODULE_INTERNAL_PROMOTER_UTIL);
-  return installed;
-}
-
 void cmd_launch(char **arg_list, size_t arg_count, char *res_msg) {
   char uri[32];
 
@@ -212,6 +219,76 @@ void cmd_launch(char **arg_list, size_t arg_count, char *res_msg) {
 void cmd_reboot(char **arg_list, size_t arg_count, char *res_msg) {
   cmd_request_reboot();
   strcpy(res_msg, "Rebooting...\n");
+}
+
+void cmd_promote(char **arg_list, size_t arg_count, char *res_msg) {
+  int result;
+
+  (void)arg_count;
+  result = promote_directory(arg_list[1]);
+  switch (result) {
+    case 0:
+      strcpy(res_msg, "Promoted.\n");
+      break;
+    case VITACOMPANION_PROMOTE_ERROR_NOT_DIRECTORY:
+      strcpy(res_msg, "Error: Only directory paths are supported; VPK files are not supported.\n");
+      break;
+    case VITACOMPANION_PROMOTE_ERROR_PATH_TOO_LONG:
+      strcpy(res_msg, "Error: Directory path is too long.\n");
+      break;
+    case VITACOMPANION_PROMOTE_ERROR_INVALID_LAYOUT:
+      strcpy(res_msg, "Error: Directory does not contain a promotable Vita application.\n");
+      break;
+    case VITACOMPANION_PROMOTE_ERROR_INVALID_SFO:
+      strcpy(res_msg, "Error: sce_sys/param.sfo is malformed.\n");
+      break;
+    case VITACOMPANION_PROMOTE_ERROR_INVALID_TITLE_ID:
+      strcpy(res_msg, "Error: TITLE_ID must contain exactly nine uppercase characters.\n");
+      break;
+    case VITACOMPANION_PROMOTE_ERROR_NO_MEMORY:
+      strcpy(res_msg, "Error: Not enough memory to prepare the directory.\n");
+      break;
+    case VITACOMPANION_PROMOTE_ERROR_INCOMPLETE_IO:
+      strcpy(res_msg, "Error: Could not completely read or write promotion metadata.\n");
+      break;
+    case VITACOMPANION_PROMOTE_ERROR_API_UNAVAILABLE:
+      strcpy(res_msg, "Error: Promotion API is unavailable.\n");
+      break;
+    case VITACOMPANION_PROMOTE_ERROR_BUSY:
+      strcpy(res_msg, "Error: Promotion service is busy.\n");
+      break;
+    default:
+      snprintf(res_msg, CMD_RESPONSE_MAX,
+        "Error: Could not promote directory (0x%08X).\n",
+        (uint32_t)result);
+      break;
+  }
+}
+
+void cmd_uninstall(char **arg_list, size_t arg_count, char *res_msg) {
+  int result;
+
+  (void)arg_count;
+  result = uninstall_title(arg_list[1]);
+  switch (result) {
+    case 0:
+      strcpy(res_msg, "Uninstalled.\n");
+      break;
+    case VITACOMPANION_PROMOTE_ERROR_INVALID_TITLE_ID:
+      strcpy(res_msg, "Error: TITLE_ID must contain exactly nine uppercase characters.\n");
+      break;
+    case VITACOMPANION_PROMOTE_ERROR_API_UNAVAILABLE:
+      strcpy(res_msg, "Error: Promotion API is unavailable.\n");
+      break;
+    case VITACOMPANION_PROMOTE_ERROR_BUSY:
+      strcpy(res_msg, "Error: Promotion service is busy.\n");
+      break;
+    default:
+      snprintf(res_msg, CMD_RESPONSE_MAX,
+        "Error: Could not uninstall app (0x%08X).\n",
+        (uint32_t)result);
+      break;
+  }
 }
 
 void cmd_screen(char **arg_list, size_t arg_count, char *res_msg) {

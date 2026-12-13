@@ -46,6 +46,35 @@ because the user module imports its input API; the user module does not load
 the kernel module itself. Reboot after replacing either module so older copies
 are not left resident in memory.
 
+# Memory allocation
+
+The user plugin provides its own 1 MiB C heap because it is an injected
+`-nostdlib` module. At startup it allocates a cached
+`SCE_KERNEL_MEMBLOCK_TYPE_USER_RWDATA` block in the host process, obtains its
+mapped base, and creates a SceLibKernel mspace over that block. `malloc`,
+`calloc`, `realloc`, and `free` use that mspace. Module shutdown destroys the
+mspace before freeing the memblock.
+
+This memory is charged to the host process's normal Sysmem budget.
+VitaCompanion does not reserve a dormant thread stack or create a separate
+memory domain.
+
+# Build configuration
+
+Production builds should use `CMAKE_BUILD_TYPE=Release` and leave
+`VITACOMPANION_ENABLE_LOGGING` set to its default value, `OFF`. With logging
+disabled, VitaCompanion and the embedded FTP server compile out their logging
+calls and format strings rather than merely leaving callbacks unset.
+
+For example:
+
+```sh
+cmake -S . -B build/release \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DVITACOMPANION_ENABLE_LOGGING=OFF
+cmake --build build/release
+```
+
 # Usage
 
 ## FTP server
@@ -60,6 +89,26 @@ It supports passive mode with `PASV`/`EPSV`, unrestricted IPv4 active mode
 with `PORT`/`EPRT`, modern and traditional directory listings, ASCII and binary
 transfers, file metadata, and transfer restart/append commands for compatibility
 with generic FTP clients.
+
+Binary transfers use a fixed pool of four 64 KiB buffers, reserving 256 KiB
+of the plugin's 1 MiB heap when the FTP service starts. Up to four binary
+uploads or downloads can therefore run concurrently without allocating a new
+transfer buffer for each operation. If all four slots are occupied, the server
+keeps the control connection open and replies with
+`450 Transfer slot unavailable; retry later.`. Simultaneous reads of the same
+path are allowed, but an overlapping operation involving a writer is rejected
+with `450 File busy.` before the destination is opened or truncated. Transfer
+admission canonicalizes Vita path aliases without changing the path used for
+I/O: Unicode case variants, an omitted slash after the device colon, repeated
+separators, `.` components, and `..` components clamped at the device root all
+share one conflict identity. Case mapping uses a fixed one-to-one Unicode table
+rather than the host process locale.
+
+FTP has no standard mechanism for advertising this active-transfer limit.
+Configure FileZilla's simultaneous-transfer, simultaneous-upload, and per-site
+connection limits to four when using the full pool capacity. A temporary `450`
+may be retried by the client, but it does not cause FileZilla to learn a lower
+server limit.
 
 If you want curl to send the full FTP path directly instead of changing
 directories first, use the double-slash URL form:
@@ -95,15 +144,23 @@ echo 'press cross; wait 100ms; release cross' | nc IP_TO_PSVITA 1338
 | `nosleep` | `on`, `off` or `status`         | enable or disable automatic suspend prevention. This is enabled by default at boot |
 | `perf`    | none                            | show clocks, per-core CPU load, FPS, the foreground app and battery state, measured over half a second |
 | `press`   | input target and values         | press a button, position a stick, or start/update a touch |
+| `promote` | `<directory>`                   | promote an extracted Vita application directory |
 | `quit`    | `<TITLEID>` or `all`            | quit an application by id, or all running applications |
 | `reboot`  | none                            | reboot the console           |
 | `release` | input target                    | release one input or all synthetic input |
-| `screen`  | `on` or `off`                   | turn screen on or off        |
+| `screen`    | `on` or `off`                   | turn screen on or off        |
 | `screenshot` | optional output path         | save the displayed frame as a BMP, by default to `ux0:data/vitacompanion_screenshot.bmp` |
-| `version` | none                            | display the loaded Vita Companion module version |
+| `uninstall` | `<TITLEID>`                     | uninstall an application by id |
+| `version`   | none                            | display the loaded Vita Companion module version |
 | `wait`    | duration ending in `ms` or `s`  | wait before executing the next chained command |
 
 `wait` accepts integer durations such as `wait 1000ms` and `wait 3s`.
+
+`promote` accepts only an extracted application directory, for example
+`promote ux0:data/my-homebrew`. It does not extract or install VPK files. If
+the directory does not already contain `sce_sys/package/head.bin`, Vita
+Companion generates compatible promotion metadata from `sce_sys/param.sfo`,
+including a fallback content ID for homebrew that omits `CONTENT_ID`.
 
 Buttons use the following form:
 

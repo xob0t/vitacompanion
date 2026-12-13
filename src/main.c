@@ -1,20 +1,21 @@
+#include "main.h"
+
 #include <psp2/kernel/modulemgr.h>
 #include <psp2/kernel/threadmgr.h>
+#if ENABLE_LOGGING == 1
+#include <psp2/io/fcntl.h>
+#endif
 #include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
-#define TAIPOOL_AS_STDLIB
 #include "cmd.h"
+#include "heap.h"
 #include "input.h"
-#include "main.h"
+#include "log.h"
 #include "net.h"
 #include "nosleep.h"
 
-#include <taipool.h>
-
 extern SceUID net_thid;
-extern volatile int all_is_up;
-extern volatile int net_connected;
 
 volatile int run;
 
@@ -26,15 +27,16 @@ int __unused module_start(SceSize argc, const void* args)
     (void)argc;
     (void)args;
 
-    result = input_start();
+    result = heap_init(1 * 1024 * 1024);
+    LOG("VitaCompanion startup, heap: 0x%08X\n", result);
     if (result < 0)
         return result;
 
-    // Required for ftpvita
-    result = taipool_init(1 * 1024 * 1024);
+    result = input_start();
     if (result < 0)
     {
-        input_end();
+        LOG("input_start failed: 0x%08X\n", result);
+        heap_term();
         return result;
     }
 
@@ -46,20 +48,24 @@ int __unused module_start(SceSize argc, const void* args)
     result = nosleep_start();
     if (result < 0)
     {
+        LOG("nosleep_start failed: 0x%08X\n", result);
         run = 0;
-        taipool_term();
+        input_end();
+        heap_term();
         return result;
     }
     result = net_start();
     if (result < 0)
     {
+        LOG("net_start failed: 0x%08X\n", result);
         run = 0;
         nosleep_end();
-        taipool_term();
         input_end();
+        heap_term();
         return result;
     }
 
+    LOG("VitaCompanion worker started\n");
     return SCE_KERNEL_START_SUCCESS;
 }
 
@@ -74,8 +80,7 @@ int __unused module_stop(SceSize argc, const void* args)
     net_end();
     nosleep_end();
     input_end();
-
-    taipool_term();
+    heap_term();
 
     return SCE_KERNEL_STOP_SUCCESS;
 }

@@ -2,7 +2,7 @@
 
 #include <stdint.h>
 
-#define VITACOMPANION_KERNEL_ABI_VERSION 4
+#define VITACOMPANION_KERNEL_ABI_VERSION 5
 #define VITACOMPANION_KERNEL_MODULE_NAME "vitacompanion_kernel"
 /* This syscall lost its fifth, stack-passed argument on device. */
 #define VITACOMPANION_TOUCH_ACTIVE_FLAG 0x100
@@ -42,3 +42,5 @@ int vitaCompanionKernelScreenCapture(vitacompanion_screen_info *info,
     void *dst, uint32_t dst_size);
 /* Current clocks and frame counters since the module started. */
 int vitaCompanionKernelGetPerf(vitacompanion_perf *perf);
+int vitaCompanionKernelRequestReboot(void);
+int vitaCompanionKernelForceReboot(void);

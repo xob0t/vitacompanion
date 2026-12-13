@@ -6,6 +6,7 @@
 #include "ftpvita_io.h"
 #include "ftpvita_path.h"
 #include "ftpvita_protocol.h"
+#include "transfer_pool.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -42,6 +43,10 @@
 #define SERVER_START_TIMEOUT_MS 5000
 #define ASCII_INPUT_SIZE 4096
 #define ASCII_OUTPUT_SIZE (ASCII_INPUT_SIZE * 2 + 2)
+
+#ifndef FTPVITA_ENABLE_LOGGING
+#define FTPVITA_ENABLE_LOGGING 1
+#endif
 
 #define FTP_DEFAULT_PATH   "/"
 
@@ -88,15 +93,9 @@ static SceUID client_list_mtx = -1;
 static int netctl_init = -1;
 static int net_init = -1;
 
+#if FTPVITA_ENABLE_LOGGING == 1
 static void (*info_log_cb)(const char *) = NULL;
 static void (*debug_log_cb)(const char *) = NULL;
-
-/* taipool's stdlib-compatible free() does not accept NULL. */
-static void free_allocated(void *ptr)
-{
-	if (ptr)
-		free(ptr);
-}
 
 static void log_func(ftpvita_log_cb_t log_cb, const char *s, ...)
 {
@@ -112,6 +111,10 @@ static void log_func(ftpvita_log_cb_t log_cb, const char *s, ...)
 
 #define INFO(...) log_func(info_log_cb, __VA_ARGS__)
 #define DEBUG(...) log_func(debug_log_cb, __VA_ARGS__)
+#else
+#define INFO(...) ((void)0)
+#define DEBUG(...) ((void)0)
+#endif
 
 static void socket_set_io_timeouts(int socket, int timeout_us)
 {
@@ -934,35 +937,57 @@ static void send_file(ftpvita_client_info_t *client, const char *path)
 {
 	unsigned char *buffer = NULL;
 	unsigned char *ascii_buffer = NULL;
+	unsigned int transfer_slot = FTPVITA_TRANSFER_INVALID_SLOT;
 	SceUID fd;
 	int bytes_read;
+	int pool_result = FTPVITA_TRANSFER_OK;
 	int transfer_ok = 1;
+	int uses_pool = client->transfer_type != FTP_TRANSFER_TYPE_ASCII;
 	unsigned int restore_point = client->restore_point;
 	ftpvita_ascii_state_t ascii_state;
 
 	DEBUG("Opening: %s\n", path);
 	client->restore_point = 0;
+	if (uses_pool) {
+		pool_result = ftpvita_transfer_pool_acquire(path,
+			FTPVITA_TRANSFER_READ, (void **)&buffer, &transfer_slot);
+		if (pool_result != FTPVITA_TRANSFER_OK) {
+			if (client->data_con_type != FTP_DATA_CONNECTION_NONE)
+				client_close_data_connection(client);
+			if (pool_result == FTPVITA_TRANSFER_PATH_BUSY)
+				client_send_ctrl_msg(client, "450 File busy." FTPVITA_EOL);
+			else if (pool_result == FTPVITA_TRANSFER_NO_SLOT)
+				client_send_ctrl_msg(client,
+					"450 Transfer slot unavailable; retry later." FTPVITA_EOL);
+			else
+				client_send_ctrl_msg(client,
+					"451 Transfer admission failed." FTPVITA_EOL);
+			return;
+		}
+	}
 
 	if ((fd = sceIoOpen(path, SCE_O_RDONLY, 0777)) >= 0) {
 
 		if (sceIoLseek32(fd, (long)restore_point, SCE_SEEK_SET) < 0) {
 			sceIoClose(fd);
+			if (uses_pool)
+				ftpvita_transfer_pool_release(transfer_slot);
 			client_send_ctrl_msg(client, "550 Invalid restart offset." FTPVITA_EOL);
 			return;
 		}
 
-		buffer = malloc(client->transfer_type == FTP_TRANSFER_TYPE_ASCII ?
-			ASCII_INPUT_SIZE : file_buf_size);
-		if (buffer == NULL) {
-			sceIoClose(fd);
-			client_send_ctrl_msg(client, "550 Could not allocate memory." FTPVITA_EOL);
-			return;
-		}
 		if (client->transfer_type == FTP_TRANSFER_TYPE_ASCII) {
+			buffer = malloc(ASCII_INPUT_SIZE);
+			if (buffer == NULL) {
+				sceIoClose(fd);
+				client_send_ctrl_msg(client,
+					"550 Could not allocate memory." FTPVITA_EOL);
+				return;
+			}
 			ascii_buffer = malloc(ASCII_OUTPUT_SIZE);
 			if (ascii_buffer == NULL) {
 				sceIoClose(fd);
-				free_allocated(buffer);
+				free(buffer);
 				client_send_ctrl_msg(client, "550 Could not allocate memory." FTPVITA_EOL);
 				return;
 			}
@@ -971,8 +996,12 @@ static void send_file(ftpvita_client_info_t *client, const char *path)
 
 		if (client_open_data_connection(client) < 0) {
 			sceIoClose(fd);
-			free_allocated(buffer);
-			free_allocated(ascii_buffer);
+			if (uses_pool)
+				ftpvita_transfer_pool_release(transfer_slot);
+			else {
+				free(buffer);
+				free(ascii_buffer);
+			}
 			if (client->data_con_type != FTP_DATA_CONNECTION_NONE)
 				client_close_data_connection(client);
 			client_send_ctrl_msg(client, "425 Cannot open data connection." FTPVITA_EOL);
@@ -1017,8 +1046,12 @@ static void send_file(ftpvita_client_info_t *client, const char *path)
 		}
 
 		sceIoClose(fd);
-		free_allocated(buffer);
-		free_allocated(ascii_buffer);
+		if (uses_pool)
+			ftpvita_transfer_pool_release(transfer_slot);
+		else {
+			free(buffer);
+			free(ascii_buffer);
+		}
 		client_close_data_connection(client);
 		if (transfer_ok)
 			client_send_ctrl_msg(client, "226 Transfer completed." FTPVITA_EOL);
@@ -1026,6 +1059,8 @@ static void send_file(ftpvita_client_info_t *client, const char *path)
 			client_send_ctrl_msg(client, "426 Connection closed; transfer aborted." FTPVITA_EOL);
 
 	} else {
+		if (uses_pool)
+			ftpvita_transfer_pool_release(transfer_slot);
 		client_send_ctrl_msg(client, "550 File not found." FTPVITA_EOL);
 	}
 }
@@ -1063,13 +1098,33 @@ static void receive_file(ftpvita_client_info_t *client, const char *path,
 {
 	unsigned char *buffer = NULL;
 	unsigned char *ascii_buffer = NULL;
+	unsigned int transfer_slot = FTPVITA_TRANSFER_INVALID_SLOT;
 	SceUID fd;
 	int bytes_recv;
+	int pool_result = FTPVITA_TRANSFER_OK;
+	int uses_pool = client->transfer_type != FTP_TRANSFER_TYPE_ASCII;
 	unsigned int restore_point = client->restore_point;
 	ftpvita_ascii_state_t ascii_state;
 
 	DEBUG("Opening: %s\n", path);
 	client->restore_point = 0;
+	if (uses_pool) {
+		pool_result = ftpvita_transfer_pool_acquire(path,
+			FTPVITA_TRANSFER_WRITE, (void **)&buffer, &transfer_slot);
+		if (pool_result != FTPVITA_TRANSFER_OK) {
+			if (client->data_con_type != FTP_DATA_CONNECTION_NONE)
+				client_close_data_connection(client);
+			if (pool_result == FTPVITA_TRANSFER_PATH_BUSY)
+				client_send_ctrl_msg(client, "450 File busy." FTPVITA_EOL);
+			else if (pool_result == FTPVITA_TRANSFER_NO_SLOT)
+				client_send_ctrl_msg(client,
+					"450 Transfer slot unavailable; retry later." FTPVITA_EOL);
+			else
+				client_send_ctrl_msg(client,
+					"451 Transfer admission failed." FTPVITA_EOL);
+			return;
+		}
+	}
 
 	int mode = SCE_O_CREAT | SCE_O_RDWR;
 	if (append)
@@ -1081,22 +1136,24 @@ static void receive_file(ftpvita_client_info_t *client, const char *path,
 		if (!append && restore_point > 0 &&
 			sceIoLseek32(fd, (long)restore_point, SCE_SEEK_SET) < 0) {
 			sceIoClose(fd);
+			if (uses_pool)
+				ftpvita_transfer_pool_release(transfer_slot);
 			client_send_ctrl_msg(client, "550 Invalid restart offset." FTPVITA_EOL);
 			return;
 		}
 
-		buffer = malloc(client->transfer_type == FTP_TRANSFER_TYPE_ASCII ?
-			ASCII_INPUT_SIZE : file_buf_size);
-		if (buffer == NULL) {
-			sceIoClose(fd);
-			client_send_ctrl_msg(client, "550 Could not allocate memory." FTPVITA_EOL);
-			return;
-		}
 		if (client->transfer_type == FTP_TRANSFER_TYPE_ASCII) {
+			buffer = malloc(ASCII_INPUT_SIZE);
+			if (buffer == NULL) {
+				sceIoClose(fd);
+				client_send_ctrl_msg(client,
+					"550 Could not allocate memory." FTPVITA_EOL);
+				return;
+			}
 			ascii_buffer = malloc(ASCII_OUTPUT_SIZE);
 			if (ascii_buffer == NULL) {
 				sceIoClose(fd);
-				free_allocated(buffer);
+				free(buffer);
 				client_send_ctrl_msg(client, "550 Could not allocate memory." FTPVITA_EOL);
 				return;
 			}
@@ -1105,8 +1162,12 @@ static void receive_file(ftpvita_client_info_t *client, const char *path,
 
 		if (client_open_data_connection(client) < 0) {
 			sceIoClose(fd);
-			free_allocated(buffer);
-			free_allocated(ascii_buffer);
+			if (uses_pool)
+				ftpvita_transfer_pool_release(transfer_slot);
+			else {
+				free(buffer);
+				free(ascii_buffer);
+			}
 			if (client->data_con_type != FTP_DATA_CONNECTION_NONE)
 				client_close_data_connection(client);
 			sceIoRemove(path);
@@ -1151,8 +1212,12 @@ static void receive_file(ftpvita_client_info_t *client, const char *path,
 		}
 
 		sceIoClose(fd);
-		free_allocated(buffer);
-		free_allocated(ascii_buffer);
+		if (uses_pool)
+			ftpvita_transfer_pool_release(transfer_slot);
+		else {
+			free(buffer);
+			free(ascii_buffer);
+		}
 		if (bytes_recv == 0) {
 			client_send_ctrl_msg(client, "226 Transfer completed." FTPVITA_EOL);
 		} else {
@@ -1162,6 +1227,8 @@ static void receive_file(ftpvita_client_info_t *client, const char *path,
 		client_close_data_connection(client);
 
 	} else {
+		if (uses_pool)
+			ftpvita_transfer_pool_release(transfer_slot);
 		client_send_ctrl_msg(client, "550 File not found." FTPVITA_EOL);
 	}
 }
@@ -1333,7 +1400,7 @@ static void cmd_SIZE_func(ftpvita_client_info_t *client)
 		if (fd < 0 || !buffer) {
 			if (fd >= 0)
 				sceIoClose(fd);
-			free_allocated(buffer);
+			free(buffer);
 			client_send_ctrl_msg(client,
 				"451 Could not calculate ASCII transfer size." FTPVITA_EOL);
 			return;
@@ -1359,7 +1426,7 @@ static void cmd_SIZE_func(ftpvita_client_info_t *client)
 		if (pending_cr)
 			transfer_size += 2;
 		sceIoClose(fd);
-		free_allocated(buffer);
+		free(buffer);
 		if (bytes_read < 0) {
 			client_send_ctrl_msg(client,
 				"451 Could not calculate ASCII transfer size." FTPVITA_EOL);
@@ -1507,7 +1574,7 @@ static void cmd_STAT_func(ftpvita_client_info_t *client)
 		clients = number_clients;
 		sceKernelUnlockMutex(client_list_mtx, 1);
 		snprintf(response, sizeof(response),
-			"211 FTPVita ready; %d client%s connected." FTPVITA_EOL,
+			"211 VitaCompanion ready; %d client%s connected." FTPVITA_EOL,
 			clients, clients == 1 ? "" : "s");
 		client_send_ctrl_msg(client, response);
 		return;
@@ -1688,7 +1755,7 @@ static void client_list_thread_end()
 		next = it->next;
 		/* Wait until the client threads ends */
 		sceKernelWaitThreadEnd(it->thid, NULL, NULL);
-		free_allocated(it);
+		free(it);
 	}
 }
 
@@ -1799,7 +1866,7 @@ static int client_thread(SceSize args, void *argp)
 	UNUSED(args);
 	DEBUG("Client thread %i started!\n", client->num);
 
-	if (client_send_ctrl_msg(client, "220 FTPVita Server ready." FTPVITA_EOL) < 0)
+	if (client_send_ctrl_msg(client, "220 VitaCompanion Server ready." FTPVITA_EOL) < 0)
 		goto cleanup;
 
 	while (1) {
@@ -1844,7 +1911,7 @@ cleanup:
 	DEBUG("Client thread %i exiting!\n", client->num);
 
 	if (client_owns_cleanup)
-		free_allocated(client);
+		free(client);
 
 	sceKernelExitDeleteThread(0);
 	return 0;
@@ -1971,7 +2038,7 @@ static int server_thread(SceSize args, void *argp)
 					"421 Too many FTP clients." FTPVITA_EOL), 0);
 				sceKernelDeleteThread(client_thid);
 				sceNetSocketClose(client_sockfd);
-				free_allocated(client);
+				free(client);
 				continue;
 			}
 
@@ -1981,7 +2048,7 @@ static int server_thread(SceSize args, void *argp)
 				client_list_delete(client);
 				sceKernelDeleteThread(client_thid);
 				sceNetSocketClose(client_sockfd);
-				free_allocated(client);
+				free(client);
 			}
 		} else {
 			if (server_stopping) {
@@ -2011,7 +2078,8 @@ exit:
 	return 0;
 }
 
-int ftpvita_init(char *vita_ip, unsigned short int *vita_port)
+static int ftpvita_init_internal(char *vita_ip, unsigned short int *vita_port,
+	int existing_network)
 {
 	int ret;
 	int i;
@@ -2022,6 +2090,9 @@ int ftpvita_init(char *vita_ip, unsigned short int *vita_port)
 	if (ftp_initialized || !vita_ip || !vita_port) {
 		return -1;
 	}
+
+	if (existing_network)
+		goto get_ip_address;
 
 	/* Init Net */
 	ret = sceNetShowNetstat();
@@ -2054,6 +2125,7 @@ int ftpvita_init(char *vita_ip, unsigned short int *vita_port)
 	if (netctl_init < 0 && netctl_init != NET_CTL_ERROR_NOT_TERMINATED)
 		goto error_netctlinit;
 
+get_ip_address:
 	/* Get IP address */
 	ret = sceNetCtlInetGetInfo(SCE_NETCTL_INFO_GET_IP_ADDRESS, &info);
 	DEBUG("sceNetCtlInetGetInfo(): 0x%08X\n", ret);
@@ -2070,6 +2142,10 @@ int ftpvita_init(char *vita_ip, unsigned short int *vita_port)
 		ret = -1;
 		goto error_netctlgetinfo;
 	}
+
+	ret = ftpvita_transfer_pool_init(file_buf_size);
+	if (ret < 0)
+		goto error_transfer_pool;
 
 	/* Create the client list mutex */
 	client_list_mtx = sceKernelCreateMutex("FTPVita_client_list_mutex", 0, 0, NULL);
@@ -2133,6 +2209,8 @@ error_server_resources:
 		sceKernelDeleteMutex(client_list_mtx);
 		client_list_mtx = -1;
 	}
+	ftpvita_transfer_pool_fini();
+error_transfer_pool:
 error_netctlgetinfo:
 	if (netctl_init == 0) {
 		sceNetCtlTerm();
@@ -2145,11 +2223,21 @@ error_netctlinit:
 	}
 error_netinit:
 	if (net_memory) {
-		free_allocated(net_memory);
+		free(net_memory);
 		net_memory = NULL;
 	}
 error_netstat:
 	return ret;
+}
+
+int ftpvita_init(char *vita_ip, unsigned short int *vita_port)
+{
+	return ftpvita_init_internal(vita_ip, vita_port, 0);
+}
+
+int ftpvita_init_existing_network(char *vita_ip, unsigned short int *vita_port)
+{
+	return ftpvita_init_internal(vita_ip, vita_port, 1);
 }
 
 void ftpvita_fini()
@@ -2182,13 +2270,14 @@ void ftpvita_fini()
 
 		client_list = NULL;
 		number_clients = 0;
+		ftpvita_transfer_pool_fini();
 
 		if (netctl_init == 0)
 			sceNetCtlTerm();
 		if (net_init == 0)
 			sceNetTerm();
 		if (net_memory)
-			free_allocated(net_memory);
+			free(net_memory);
 
 		netctl_init = -1;
 		net_init = -1;
@@ -2235,17 +2324,25 @@ int ftpvita_del_device(const char *devname)
 
 void ftpvita_set_info_log_cb(ftpvita_log_cb_t cb)
 {
+#if FTPVITA_ENABLE_LOGGING == 1
 	info_log_cb = cb;
+#else
+	(void)cb;
+#endif
 }
 
 void ftpvita_set_debug_log_cb(ftpvita_log_cb_t cb)
 {
+#if FTPVITA_ENABLE_LOGGING == 1
 	debug_log_cb = cb;
+#else
+	(void)cb;
+#endif
 }
 
 void ftpvita_set_file_buf_size(unsigned int size)
 {
-	if (size > 0)
+	if (size > 0 && !ftp_initialized)
 		file_buf_size = size;
 }
 

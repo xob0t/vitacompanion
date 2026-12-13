@@ -15,6 +15,14 @@ include("${VITASDK}/share/vita.cmake" REQUIRED)
 set(VITACOMPANION_FTP_PORT 1337 CACHE STRING "FTP control port")
 set(VITACOMPANION_CMD_PORT 1338 CACHE STRING "Command server port")
 set(VITACOMPANION_MODULE_NAME "vitacompanion" CACHE STRING "Vita module name")
+option(VITACOMPANION_ENABLE_LOGGING
+  "Compile VitaCompanion and FTP logging support" OFF)
+
+if(VITACOMPANION_ENABLE_LOGGING)
+  set(VITACOMPANION_LOGGING_VALUE 1)
+else()
+  set(VITACOMPANION_LOGGING_VALUE 0)
+endif()
 
 if(NOT VITACOMPANION_FTP_PORT MATCHES "^[0-9]+$" OR
    VITACOMPANION_FTP_PORT LESS 1 OR VITACOMPANION_FTP_PORT GREATER 65535)
@@ -49,7 +57,10 @@ add_library(ftpvita STATIC
         vendor/libftpvita/ftpvita_path.c
         vendor/libftpvita/ftpvita_path.h
         vendor/libftpvita/ftpvita_protocol.c
-        vendor/libftpvita/ftpvita_protocol.h)
+        vendor/libftpvita/ftpvita_protocol.h
+        vendor/libftpvita/transfer_pool.c
+        vendor/libftpvita/transfer_pool.h
+        vendor/libftpvita/unicode_upper_table.h)
 
 add_library(miniz_tinfl STATIC
         vendor/miniz/miniz_tinfl.c
@@ -61,7 +72,11 @@ target_compile_definitions(miniz_tinfl PRIVATE
 )
 
 add_executable(vitacompanion_kernel
-        kernel/main.c)
+        kernel/main.c
+        kernel/reboot.c
+        kernel/reboot.h
+        kernel/threadmgr_event_flag_list.S
+        kernel/touch_patch.c)
 
 target_compile_definitions(vitacompanion_kernel PRIVATE
   __VITA_KERNEL__
@@ -73,7 +88,9 @@ target_link_libraries(vitacompanion_kernel
   SceDisplayForDriver_stub
   ScePowerForDriver_stub
   SceSysclibForDriver_stub
+  SceKernelSuspendForDriver_stub
   SceSysmemForDriver_stub
+  SceSysconForDriver_stub
   SceThreadmgrForDriver_stub
   gcc
 )
@@ -92,6 +109,8 @@ vita_create_stubs(vitacompanion_kernel_stubs vitacompanion_kernel
 add_executable(vitacompanion
         src/main.c
         src/main.h
+        src/heap.c
+        src/heap.h
         src/log.c
         src/log.h
         src/cmd.c
@@ -102,6 +121,14 @@ add_executable(vitacompanion
         src/nosleep.h
         src/parser.c
         src/parser.h
+        src/promote.c
+        src/promote.h
+        src/promote_head_template.c
+        src/promote_head_template.h
+        src/reboot.c
+        src/reboot.h
+        src/sha1.c
+        src/sha1.h
         src/input.c
         src/input.h
         src/input_parse.c
@@ -120,29 +147,30 @@ add_executable(vitacompanion
         src/screenshot_format.c
         src/screenshot_format.h
         src/cmd_definitions.c
-        src/cmd_definitions.h
-        src/shellutil_stub.S)
+        src/cmd_definitions.h)
 
 target_compile_definitions(ftpvita PRIVATE
   FTP_PORT=${VITACOMPANION_FTP_PORT}
+  FTPVITA_ENABLE_LOGGING=${VITACOMPANION_LOGGING_VALUE}
 )
 target_compile_definitions(vitacompanion PRIVATE
   CMD_PORT=${VITACOMPANION_CMD_PORT}
+  ENABLE_LOGGING=${VITACOMPANION_LOGGING_VALUE}
 )
 
 add_dependencies(vitacompanion vitacompanion_kernel_stubs)
 
 target_link_libraries(vitacompanion
-  taipool
+  taihen_stub
   ftpvita
   miniz_tinfl
   k
   gcc
   SceLibKernel_stub_weak
+  SceSysmem_stub
   SceNet_stub_weak
   SceNetCtl_stub_weak
-  SceSysmodule_stub_weak
-  SceSysmem_stub_weak
+  SceSysmodule_stub
   SceKernelThreadMgr_stub_weak
   SceIofilemgr_stub_weak
   SceRtc_stub_weak
@@ -150,7 +178,6 @@ target_link_libraries(vitacompanion
   SceKernelModulemgr_stub
   SceProcessmgr_stub_weak
   ScePower_stub
-  ScePromoterUtil_stub_weak
   ${CMAKE_CURRENT_BINARY_DIR}/libvitacompanion_kernel_stub.a
 )
 

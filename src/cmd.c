@@ -2,6 +2,7 @@
 
 #include "cmd_definitions.h"
 #include "parser.h"
+#include "reboot.h"
 
 #include <psp2/kernel/modulemgr.h>
 #include <stdbool.h>
@@ -20,14 +21,8 @@
 #define CMD_RES_MAX (8192)
 #define CMD_IO_TIMEOUT_US (15 * 1000 * 1000)
 #define CMD_START_TIMEOUT_MS 5000
-/* Plain reset if the shell has not restarted the console by then. */
-#define CMD_REBOOT_FALLBACK_US (15 * 1000 * 1000)
-
-/* SceShell's own restart; see src/shellutil_stub.S. */
-int sceShellUtilRequestColdReset(int flags);
 
 extern volatile int run;
-extern volatile int all_is_up;
 extern volatile int net_connected;
 
 static SceUID loader_thid = -1;
@@ -452,15 +447,7 @@ int cmd_thread(unsigned int args, void* argp)
 
             if (reboot_requested)
             {
-                /*
-                 * Restart now that the reply has been sent. SceShell's own
-                 * restart disconnects Wi-Fi first; after a plain
-                 * scePowerRequestColdReset the Vita can drop off Wi-Fi
-                 * shortly after boot and not reconnect.
-                 */
-                sceShellUtilRequestColdReset(0);
-                sceKernelDelayThread(CMD_REBOOT_FALLBACK_US);
-                scePowerRequestColdReset();
+                reboot_request();
                 break;
             }
         }
