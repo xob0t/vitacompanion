@@ -149,7 +149,7 @@ echo 'press cross; wait 100ms; release cross' | nc IP_TO_PSVITA 1338
 | `reboot`  | none                            | reboot the console           |
 | `release` | input target                    | release one input or all synthetic input |
 | `screen`    | `on` or `off`                   | turn screen on or off        |
-| `screenshot` | optional output path         | save the displayed frame as a BMP, by default to `ux0:data/vitacompanion_screenshot.bmp` |
+| `screenshot` | optional output path or `system` | save a BMP or request a system screenshot in Photos |
 | `uninstall` | `<TITLEID>`                     | uninstall an application by id |
 | `version`   | none                            | display the loaded Vita Companion module version |
 | `wait`    | duration ending in `ms` or `s`  | wait before executing the next chained command |
@@ -230,17 +230,27 @@ is left in place.
 
 ### Taking a screenshot
 
-`screenshot` saves the frame currently on the display as a 24-bit BMP. Fetch
-it over FTP afterwards:
+`screenshot` saves a 24-bit BMP to `ux0:data/vitacompanion_screenshot.bmp`.
+You can also choose a path with `screenshot ux0:data/shot.bmp`. Check for a
+`Saved` reply before fetching the file over FTP.
 
 ```
 echo screenshot | nc IP_TO_VITA 1338
 curl -o shot.bmp ftp://IP_TO_VITA:1337/ux0:/data/vitacompanion_screenshot.bmp
 ```
 
-The foreground application's framebuffer is captured. When no application is
-running, the shell's framebuffer is captured instead. The next frame the
-application shows is copied while it waits, so a game pauses for about 50 ms.
+Use `screenshot system` to send PS + Start directly. This holds PS for
+150 ms, adds Start for 300 ms, then releases Start and PS. The Vita chooses
+the filename and saves the screenshot in Photos if the app allows it.
+The reply confirms only that the shortcut was sent.
+
+If the BMP buffer is unavailable, both the default and custom path commands
+automatically try the same shortcut. The reply starts with
+`BMP buffer unavailable.` and any previous BMP stays unchanged.
+
+BMP captures use the foreground application's framebuffer or the shell's
+framebuffer when no application is running. The application waits while the
+kernel copies its next frame, so a game pauses for about 50 ms.
 The kernel module reads the framebuffer, so update both modules together.
  
  **Note**: Commands are defined in [`src/cmd_definitions.c`](https://github.com/robsdedude/vitacompanion/blob/master/src/cmd_definitions.c), you can add new commands there.

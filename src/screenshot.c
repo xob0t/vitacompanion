@@ -2,9 +2,12 @@
 
 #include "screenshot_format.h"
 
+#include <psp2/ctrl.h>
 #include <psp2/io/fcntl.h>
 #include <psp2/kernel/sysmem.h>
+#include <psp2/kernel/threadmgr.h>
 #include <stdio.h>
+#include <string.h>
 #include <vitacompanion_kernel.h>
 
 #define SCREENSHOT_BATCH_ROWS 16
@@ -24,7 +27,37 @@ static int write_all(SceUID fd, const uint8_t *buffer, SceSize size)
     return 0;
 }
 
-/* Writes the displayed frame to path as a BMP and describes the result. */
+/* Release each button we pressed even if a delay or the next press fails. */
+static int request_system_screenshot(char *res_msg, size_t res_size,
+    bool fallback)
+{
+    const char *prefix = fallback ? "BMP buffer unavailable. " : "";
+    int result = vitaCompanionKernelSetButtons(SCE_CTRL_PSBUTTON, 1);
+
+    if (result >= 0)
+    {
+        result = sceKernelDelayThread(150 * 1000);
+        if (result >= 0)
+            result = vitaCompanionKernelSetButtons(SCE_CTRL_START, 1);
+        if (result >= 0)
+        {
+            result = sceKernelDelayThread(300 * 1000);
+            if (vitaCompanionKernelSetButtons(SCE_CTRL_START, 0) < 0)
+                result = -1;
+        }
+        if (vitaCompanionKernelSetButtons(SCE_CTRL_PSBUTTON, 0) < 0)
+            result = -1;
+    }
+
+    if (result < 0)
+        snprintf(res_msg, res_size, "Error: %sCould not send PS + Start.\n",
+            prefix);
+    else
+        snprintf(res_msg, res_size,
+            "%sSystem screenshot requested. Check Photos.\n", prefix);
+    return result;
+}
+
 int screenshot_save(const char *path, char *res_msg, size_t res_size)
 {
     vitacompanion_screen_info info;
@@ -38,6 +71,9 @@ int screenshot_save(const char *path, char *res_msg, size_t res_size)
     SceUID block;
     SceUID fd;
     int result;
+
+    if (strcmp(path, "system") == 0)
+        return request_system_screenshot(res_msg, res_size, false);
 
     result = vitaCompanionKernelScreenCapture(&info, NULL, 0);
     if (result < 0)
@@ -65,8 +101,7 @@ int screenshot_save(const char *path, char *res_msg, size_t res_size)
     {
         if (block >= 0)
             sceKernelFreeMemBlock(block);
-        snprintf(res_msg, res_size, "Error: out of memory.\n");
-        return -1;
+        return request_system_screenshot(res_msg, res_size, true);
     }
     frame = base;
     bmp_rows = frame + frame_size;

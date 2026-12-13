@@ -211,7 +211,7 @@ class CommandFeatureTests(unittest.TestCase):
                     "reboot    \t\tReboot the console\n"
                     "release   \t\tRelease a synthetic input\n"
                     "screen    \t\tTurn the screen on or off\n"
-                    "screenshot\t\tSave the displayed frame as a BMP\n"
+                    "screenshot\t\tSave a BMP or use 'screenshot system' for Photos\n"
                     "uninstall \t\tUninstall an app by Title ID\n"
                     "version   \t\tDisplay the Vita Companion version\n"
                     "wait      \t\tWait for a duration such as 100ms or 3s\n";
@@ -247,6 +247,137 @@ class CommandFeatureTests(unittest.TestCase):
                 "-Wno-unused-parameter",
                 "-fno-builtin-snprintf",
             ),
+        )
+
+    def test_screenshot_system_and_low_memory_fallback(self):
+        compile_and_run(
+            r"""
+            #include "screenshot.h"
+            #include <vitacompanion_kernel.h>
+            #include <string.h>
+
+            static char events[32];
+            static int n;
+            static int fail_start;
+            static int block;
+            static unsigned char buffer[4096];
+
+            int vitaCompanionKernelSetButtons(uint32_t mask, int pressed)
+            {
+                if (mask == 0x10000)
+                    events[n++] = pressed ? 'P' : 'p';
+                else if (mask == 8)
+                {
+                    events[n++] = pressed ? 'S' : 's';
+                    if (pressed && fail_start)
+                        return -1;
+                }
+                else
+                    return -1;
+                return 0;
+            }
+
+            int sceKernelDelayThread(unsigned int us)
+            {
+                events[n++] = us == 150000 ? '1' : us == 300000 ? '2' : '?';
+                return 0;
+            }
+
+            int vitaCompanionKernelScreenCapture(vitacompanion_screen_info *info,
+                void *dst, uint32_t size)
+            {
+                events[n++] = dst ? 'C' : 'Q';
+                *info = (vitacompanion_screen_info){1, 1, 0};
+                return dst && size != 4 ? -1 : 4;
+            }
+
+            int sceKernelAllocMemBlock(const char *name, int type,
+                unsigned int size, void *opt)
+            {
+                events[n++] = 'A';
+                return block;
+            }
+            int sceKernelGetMemBlockBase(int id, void **base)
+            {
+                *base = buffer;
+                return id == 2 ? -1 : 0;
+            }
+            int sceKernelFreeMemBlock(int id) { events[n++] = 'F'; return 0; }
+            int sceIoOpen(const char *path, int flags, int mode)
+            {
+                events[n++] = 'O';
+                return strcmp(path, "bad.bmp") == 0 ? -1 : 1;
+            }
+            int sceIoWrite(int fd, const void *data, unsigned int size)
+            {
+                events[n++] = 'W';
+                return size;
+            }
+            int sceIoClose(int fd) { return 0; }
+            int sceIoRemove(const char *path) { return 0; }
+
+            static int check(const char *path, const char *expected,
+                const char *reply)
+            {
+                char msg[256];
+                n = 0;
+                screenshot_save(path, msg, sizeof(msg));
+                events[n] = '\0';
+                return strcmp(events, expected) == 0 &&
+                    strncmp(msg, reply, strlen(reply)) == 0;
+            }
+
+            int main(void)
+            {
+                if (!check("system", "P1S2sp", "System screenshot requested"))
+                    return 1;
+                block = -1;
+                if (!check(SCREENSHOT_DEFAULT_PATH, "QAP1S2sp",
+                    "BMP buffer unavailable. System screenshot requested"))
+                    return 2;
+                block = 2;
+                if (!check("custom.bmp", "QAFP1S2sp", "BMP buffer unavailable."))
+                    return 3;
+                block = 1;
+                if (!check("custom.bmp", "QACOWWF", "Saved custom.bmp"))
+                    return 4;
+                if (!check("bad.bmp", "QACOF", "Error: cannot create"))
+                    return 5;
+                fail_start = 1;
+                if (!check("system", "P1Sp", "Error:"))
+                    return 6;
+                return 0;
+            }
+            """,
+            ("src/screenshot.c", "src/screenshot_format.c"),
+            {
+                "psp2/ctrl.h": """
+                    #define SCE_CTRL_PSBUTTON 0x10000
+                    #define SCE_CTRL_START 8
+                """,
+                "psp2/io/fcntl.h": """
+                    typedef int SceUID;
+                    typedef unsigned int SceSize;
+                    #define SCE_O_WRONLY 1
+                    #define SCE_O_CREAT 2
+                    #define SCE_O_TRUNC 4
+                    int sceIoOpen(const char *, int, int);
+                    int sceIoWrite(int, const void *, unsigned int);
+                    int sceIoClose(int);
+                    int sceIoRemove(const char *);
+                """,
+                "psp2/kernel/sysmem.h": """
+                    #define SCE_KERNEL_MEMBLOCK_TYPE_USER_RW 1
+                    int sceKernelAllocMemBlock(const char *, int,
+                        unsigned int, void *);
+                    int sceKernelGetMemBlockBase(int, void **);
+                    int sceKernelFreeMemBlock(int);
+                """,
+                "psp2/kernel/threadmgr.h": """
+                    int sceKernelDelayThread(unsigned int);
+                """,
+            },
+            extra_cflags=("-Wno-unused-parameter",),
         )
 
     def test_reboot_uses_kernel_escalation_watchdogs(self):
